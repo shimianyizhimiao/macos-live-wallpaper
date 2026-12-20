@@ -23,18 +23,31 @@ let BUNDLE_ID = Bundle.main.bundleIdentifier ?? "com.dynwall.app"
 /// 主程式用「動態壁紙」；把影片包成的獨立 App（例如 com.dynwall.19juan）用自己的資料夾，兩者互不干擾
 let DIR_SUFFIX = (BUNDLE_ID == "com.dynwall.app") ? "" : "-" + (BUNDLE_ID.split(separator: ".").last.map(String.init) ?? "app")
 /// 掃系統桌布設定（所有 space / display / Idle）找出被引用的 poster 檔名
+/// 注意：Configuration 是 binary plist 的 Data，直接 String(describing:) 只會看到 hex，
+/// 一定要逐層解開才拿得到真正的 URL。
 func posterRefsInStore() -> Set<String> {
     var out = Set<String>()
     let url = HOME.appendingPathComponent("Library/Application Support/com.apple.wallpaper/Store/Index.plist")
     guard let data = try? Data(contentsOf: url),
-          let d = try? PropertyListSerialization.propertyList(from: data, format: nil) else { return out }
-    let raw = String(describing: d)
-    let ns = raw as NSString
-    if let re = try? NSRegularExpression(pattern: "poster-[0-9a-f]+-[0-9]+\\.[a-z]+") {
-        re.enumerateMatches(in: raw, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
-            if let m = m { out.insert(ns.substring(with: m.range)) }
+          let root = try? PropertyListSerialization.propertyList(from: data, format: nil) else { return out }
+    func scan(_ node: Any) {
+        if let d = node as? [String: Any] {
+            if let conf = d["Configuration"] as? Data,
+               let inner = try? PropertyListSerialization.propertyList(from: conf, format: nil) {
+                let raw = String(describing: inner)
+                let ns = raw as NSString
+                if let re = try? NSRegularExpression(pattern: "poster-[0-9a-f]+-[0-9]+\\.[a-z]+") {
+                    re.enumerateMatches(in: raw, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+                        if let m = m { out.insert(ns.substring(with: m.range)) }
+                    }
+                }
+            }
+            for v in d.values { scan(v) }
+        } else if let arr = node as? [Any] {
+            for v in arr { scan(v) }
         }
     }
+    scan(root)
     return out
 }
 
@@ -1558,6 +1571,8 @@ try? data.write(to: URL(fileURLWithPath: "/tmp/library-snap.png"))
 
     func healthTick() {
         healthLogTick += 1
+        // 每 20 次（約 60 秒）檢查一次系統桌布／鎖定畫面指到的海報還在不在；不在就自己修
+        if healthLogTick % 20 == 0 { verifyPosterRefs() }
         // 速度自我修復：任何 play() / 重掛 item 都會把 rate 拉回 1.0，這裡每 3 秒校正一次
         for sw in screens {
             guard let p = sw.player, !cfg.paused, cfg.kind == "video" else { continue }
@@ -2728,6 +2743,22 @@ extension AppDelegate {
                 fixMissingPosterRefs(in: &child, poster: poster)
                 node[k] = child
             }
+        }
+    }
+
+    /// 每分鐘自檢：Index.plist 指到的海報檔是否還存在；缺了就立刻修
+    func verifyPosterRefs() {
+        let dir = CACHE_DIR.appendingPathComponent("posters", isDirectory: true)
+        let refs = posterRefsInStore()
+        guard !refs.isEmpty else { say("POSTER-CHECK refs=0（讀不到系統設定）"); return }
+        let missing = refs.filter { !fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+        if missing.isEmpty { return }
+        say("POSTER-CHECK dangling=\(missing.count) → self-heal")
+        // 先修系統設定裡懸空的參照（指到現有最新海報），再保險重生一張
+        let newest = dir.appendingPathComponent(refs.first { fm.fileExists(atPath: dir.appendingPathComponent($0).path) } ?? "")
+        _ = syncLockToDesktop()
+        if !fm.fileExists(atPath: newest.path) {
+            for sw in screens { sw.writeDesktopPoster(nil, force: true) }
         }
     }
 

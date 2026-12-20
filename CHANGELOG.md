@@ -1,5 +1,17 @@
 # 更新紀錄
 
+## v0.9.21
+
+### 「懸空海報」問題的長期防護（三層）
+
+1. **不製造**：`prunePosters` 掃 `Index.plist`，任何被指到的海報一律不刪
+2. **套用／啟動／鎖定時修**：`fixMissingPosterRefs()` 把指到不存在檔案的位置改指到現有海報
+3. **每分鐘自檢**：`healthTick` 每 20 次呼叫 `verifyPosterRefs()`，發現 dangling 立刻修並記 `POSTER-CHECK dangling`
+
+修掉 `posterRefsInStore()` 讀不到資料的 bug：`Configuration` 是 binary plist 的 Data，之前用 `String(describing:)` 只看到 hex，導致 refs 永遠是 0（自檢等於沒作用）。現在逐層解開再比對。
+
+新增回歸測試 `tools/poster_ref_test.sh`：刪掉目前指到的海報 → 等 App 自己修 → 檢查 Desktop／Idle 都指向存在的檔案。實測 **PASS（10 秒內修好）**。
+
 ## v0.9.20
 
 ### 修：Mission Control／切換空間時看到的是舊桌布縮圖
