@@ -1,5 +1,15 @@
 # 更新紀錄
 
+## v0.9.20
+
+### 修：Mission Control／切換空間時看到的是舊桌布縮圖
+
+`Index.plist` 裡系統桌布指到的 `poster-...png` 被快取清理刪掉了（只剩 4 張新的、被指的那張不見了），變成**懸空參照**：實際桌面因為我們的視窗蓋在上面看不出來，但 Mission Control 的「桌面」縮圖是用系統桌布畫的，就會顯示舊圖／別的圖。
+
+- `prunePosters` 現在會掃 `Index.plist`，任何 space／display／Idle 指到的海報一律不刪
+- 啟動／套用／同步時檢查：指到不存在的海報 → 自動改指到現有的那張，並記 `STORE fixed dangling poster`
+- 實測修好後 4 個位置（display／space 的 Desktop 與 Idle）都指向存在的 `poster-979797697d6f79e2-1797752808.png`，`exists=True`
+
 ## v0.9.19
 
 ### 修：鎖定畫面又變回舊圖

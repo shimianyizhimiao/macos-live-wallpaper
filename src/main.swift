@@ -22,6 +22,22 @@ let HOME = fm.homeDirectoryForCurrentUser
 let BUNDLE_ID = Bundle.main.bundleIdentifier ?? "com.dynwall.app"
 /// 主程式用「動態壁紙」；把影片包成的獨立 App（例如 com.dynwall.19juan）用自己的資料夾，兩者互不干擾
 let DIR_SUFFIX = (BUNDLE_ID == "com.dynwall.app") ? "" : "-" + (BUNDLE_ID.split(separator: ".").last.map(String.init) ?? "app")
+/// 掃系統桌布設定（所有 space / display / Idle）找出被引用的 poster 檔名
+func posterRefsInStore() -> Set<String> {
+    var out = Set<String>()
+    let url = HOME.appendingPathComponent("Library/Application Support/com.apple.wallpaper/Store/Index.plist")
+    guard let data = try? Data(contentsOf: url),
+          let d = try? PropertyListSerialization.propertyList(from: data, format: nil) else { return out }
+    let raw = String(describing: d)
+    let ns = raw as NSString
+    if let re = try? NSRegularExpression(pattern: "poster-[0-9a-f]+-[0-9]+\\.[a-z]+") {
+        re.enumerateMatches(in: raw, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+            if let m = m { out.insert(ns.substring(with: m.range)) }
+        }
+    }
+    return out
+}
+
 let SUPPORT_DIR = HOME.appendingPathComponent("Library/Application Support/動態壁紙\(DIR_SUFFIX)", isDirectory: true)
 let CUSTOM_DIR = SUPPORT_DIR.appendingPathComponent("wallpapers", isDirectory: true)
 let CACHE_DIR = HOME.appendingPathComponent("Library/Caches/動態壁紙\(DIR_SUFFIX)", isDirectory: true)
@@ -474,6 +490,7 @@ final class ScreenWallpaper {
         player?.pause()
         player = nil
         looper = nil
+        currentVideoURL = nil
         playerLayer?.removeFromSuperlayer()
         playerLayer = nil
         if let wv = webView {
@@ -762,6 +779,7 @@ final class ScreenWallpaper {
         // 正在當桌布的那張絕對不能刪，否則系統桌布會指向一個不存在的檔案
         var protected = Set<String>([keep.lastPathComponent])
         if let cur = NSWorkspace.shared.desktopImageURL(for: screen) { protected.insert(cur.lastPathComponent) }
+        for n in posterRefsInStore() { protected.insert(n) }   // Index.plist 裡任何一格指到的都不能刪
         if let lp = lastPosterURL { protected.insert(lp.lastPathComponent) }
         let others = files.filter { !protected.contains($0.lastPathComponent) }.sorted { a, b in
             let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -779,6 +797,9 @@ final class ScreenWallpaper {
         let p = AVQueuePlayer()
         p.actionAtItemEnd = .advance
         looper = AVPlayerLooper(player: p, templateItem: item)
+        currentVideoURL = url
+        frozenTicks = 0
+        lastVideoTime = -1
         p.isMuted = cfg.mute
         p.volume = cfg.mute ? 0 : 1
         p.preventsDisplaySleepDuringVideoPlayback = false
@@ -916,7 +937,9 @@ final class ScreenWallpaper {
         }
     }
 
-    /// 影片「看起來在播但畫面定格」的救援：先 seek 一下，沒用就重掛 item
+    /// 影片「看起來在播但畫面定格」的救援：先 seek，再不行就重掛 player，
+    /// 最後整條影片堆疊重來。frozenTicks 只在「時間真的前進」時由 healthTick 歸零，
+    /// 不能在這裡歸零，否則永遠停在 seek 那一步（曾導致卡死數小時）。
     func unfreezeVideo() {
         guard let p = player else { return }
         frozenTicks += 1
@@ -925,15 +948,54 @@ final class ScreenWallpaper {
             p.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { _ in p.play(); if self.cfg.rate != 1.0 { p.rate = Float(self.cfg.rate) } }
             return
         }
-        if let url = currentVideoURL {
-            say("UNFREEZE rebuild screen=\(displayID) url=\(url.lastPathComponent)")
-            let item = AVPlayerItem(url: url)
-            p.replaceCurrentItem(with: item)
-            p.play()
-            if self.cfg.rate != 1.0 { p.rate = Float(self.cfg.rate) }
-        if cfg.rate != 1.0 { p.rate = Float(cfg.rate) }
+        if frozenTicks == 2 {
+            say("UNFREEZE rebuild screen=\(displayID)")
+            softRebuildPlayer()
+            return
         }
+        if frozenTicks >= 4 && frozenTicks % 4 == 0 {
+            say("UNFREEZE restart screen=\(displayID) frozen=\(frozenTicks)")
+            restartVideoStack()
+        }
+    }
+
+    /// 影片來源：優先用手上記著的，其次從設定解析
+    func videoSourceURL() -> URL? {
+        if let u = currentVideoURL { return u }
+        guard cfg.kind == "video" else { return nil }
+        let u = URL(fileURLWithPath: resolveRef(cfg.ref))
+        return fm.fileExists(atPath: u.path) ? u : nil
+    }
+
+    /// 只換 player／looper，保留 layer 與視窗（不會黑閃）
+    func softRebuildPlayer() {
+        guard let url = videoSourceURL() else { return }
+        player?.pause()
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 1.0
+        let p = AVQueuePlayer()
+        p.actionAtItemEnd = .advance
+        looper = AVPlayerLooper(player: p, templateItem: item)
+        p.isMuted = cfg.mute
+        p.volume = cfg.mute ? 0 : 1
+        p.preventsDisplaySleepDuringVideoPlayback = false
+        playerLayer?.player = p
+        player = p
+        lastVideoTime = -1
+        p.defaultRate = Float(cfg.rate)
+        p.play()
+        if cfg.rate != 1.0 { p.rate = Float(cfg.rate) }
+    }
+
+    /// 整條影片堆疊重建（等同對這個螢幕重新 apply）
+    func restartVideoStack() {
+        guard let url = videoSourceURL() else { return }
+        teardownContent()
+        if !setupVideo(url) { setupBuiltin("aurora") }
+        updateDim(cfg.dim)
+        if cfg.paused { pauseContent() }
         frozenTicks = 0
+        lastVideoTime = -1
     }
 
     /// 被別的視窗蓋住再露出來時，替這個螢幕補一格
@@ -1547,12 +1609,21 @@ try? data.write(to: URL(fileURLWithPath: "/tmp/library-snap.png"))
                     say("HEALTH reorder screen=\(sw.displayID)")
                 }
             }
-            if let p = sw.player, !cfg.paused, !pausedByFullscreen, !pausedBySystem {
+            if let p = sw.player, !cfg.paused, !pausedByFullscreen, !pausedBySystem,
+               let it = p.currentItem, it.status == .failed {
+                // 檔案讀不到（外接碟拔掉、檔案被鎖）時時間不會走，直接跳到重啟整條影片
+                say("HEALTH item-failed screen=\(sw.displayID) err=\(it.error?.localizedDescription ?? "-")")
+                sw.frozenTicks = 3
+                sw.unfreezeVideo()
+                sw.lastVideoTime = -1
+            } else if let p = sw.player, !cfg.paused, !pausedByFullscreen, !pausedBySystem {
                 let t = p.currentTime().seconds
-                if abs(t - sw.lastVideoTime) < 0.03 {
-                    sw.unfreezeVideo()
-                } else {
+                // currentTime 可能是 nan（item 讀不到），nan 一律當成「沒前進」
+                let advanced = t.isFinite && sw.lastVideoTime.isFinite && abs(t - sw.lastVideoTime) >= 0.03
+                if advanced {
                     sw.frozenTicks = 0
+                } else {
+                    sw.unfreezeVideo()
                 }
                 sw.lastVideoTime = t
             }
@@ -2624,6 +2695,42 @@ extension AppDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: w)
     }
 
+    /// 把指向「已不存在的海報檔」的 Desktop/Idle 改成指到 poster
+    private func fixMissingPosterRefs(in node: inout [String: Any], poster: URL) {
+        for (k, v) in node {
+            if k == "Desktop" || k == "Idle", var blk = v as? [String: Any],
+               var content = blk["Content"] as? [String: Any],
+               var choices = content["Choices"] as? [[String: Any]], !choices.isEmpty {
+                var dirty = false
+                for i in choices.indices {
+                    guard let conf = choices[i]["Configuration"] as? Data,
+                          let inner = try? PropertyListSerialization.propertyList(from: conf, format: nil) as? [String: Any] else { continue }
+                    let rawURL: String = (inner["url"] as? [String: Any])?["relative"] as? String ?? (inner["url"] as? String ?? "")
+                    guard rawURL.contains("poster-") else { continue }
+                    let path = URL(string: rawURL)?.path ?? ""
+                    if !fm.fileExists(atPath: path) {
+                        var newInner = inner
+                        newInner["type"] = "imageFile"
+                        newInner["url"] = ["relative": poster.absoluteString]
+                        if let d = try? PropertyListSerialization.data(fromPropertyList: newInner, format: .binary, options: 0) {
+                            choices[i]["Configuration"] = d
+                            dirty = true
+                        }
+                    }
+                }
+                if dirty {
+                    content["Choices"] = choices
+                    blk["Content"] = content
+                    node[k] = blk
+                    say("STORE fixed dangling poster → \(poster.lastPathComponent)")
+                }
+            } else if var child = v as? [String: Any] {
+                fixMissingPosterRefs(in: &child, poster: poster)
+                node[k] = child
+            }
+        }
+    }
+
     /// 遞迴把所有「同時有 Desktop/Idle」的節點同步（SystemDefault / Spaces / Displays 都要）
     private func syncIdleTree(_ node: Any) -> (Any, Int) {
         if var d = node as? [String: Any] {
@@ -2652,7 +2759,20 @@ extension AppDelegate {
     /// 把「鎖定畫面（Idle）」設成跟桌面同一張 —— 打密碼時就不會再看到舊圖
     @discardableResult
     func syncLockToDesktop() -> Bool {
-        guard let obj = readWallpaperStore() else { say("STORE read failed"); return false }
+        guard var obj = readWallpaperStore() else { say("STORE read failed"); return false }
+        // 系統指到的海報被清掉了 → 桌面縮圖／Mission Control 會變回舊圖，改成指到現有的海報
+        if let lp = screens.compactMap({ $0.lastPosterURL }).last { fixMissingPosterRefs(in: &obj, poster: lp) }
+        let refs = posterRefsInStore()
+        let dir = CACHE_DIR.appendingPathComponent("posters", isDirectory: true)
+        let missing = refs.filter { !fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+        if !missing.isEmpty {
+            say("STORE poster missing=\(missing.count) → regenerate")
+            for sw in screens { sw.writeDesktopPoster(nil, force: true) }
+            lockSyncWork?.cancel()
+            let w = DispatchWorkItem { [weak self] in self?.syncLockToDesktop() }
+            lockSyncWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12.0, execute: w)
+        }
         let (patched, changed) = syncIdleTree(obj)
         guard changed > 0, let out = patched as? [String: Any] else { say("STORE 沒有可同步的節點"); return false }
         backupWallpaperStore()
