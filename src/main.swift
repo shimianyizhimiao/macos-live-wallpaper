@@ -809,6 +809,7 @@ final class ScreenWallpaper {
         item.preferredForwardBufferDuration = 1.0
         let p = AVQueuePlayer()
         p.actionAtItemEnd = .advance
+        p.automaticallyWaitsToMinimizeStalling = false
         looper = AVPlayerLooper(player: p, templateItem: item)
         currentVideoURL = url
         frozenTicks = 0
@@ -958,10 +959,12 @@ final class ScreenWallpaper {
         frozenTicks += 1
         if frozenTicks == 1, let t = p.currentItem?.currentTime() {
             say("UNFREEZE seek screen=\(displayID)")
-            p.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { _ in p.play(); if self.cfg.rate != 1.0 { p.rate = Float(self.cfg.rate) } }
+            let r = cfg.rate == 1.0 ? 1.0 : Float(cfg.rate)
+            p.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { _ in p.playImmediately(atRate: r) }
             return
         }
         if frozenTicks == 2 {
+            // 只 seek 沒救回來 → 直接重建 player（比重啟整條 stack 快很多、不會黑閃）
             say("UNFREEZE rebuild screen=\(displayID)")
             softRebuildPlayer()
             return
@@ -988,6 +991,7 @@ final class ScreenWallpaper {
         item.preferredForwardBufferDuration = 1.0
         let p = AVQueuePlayer()
         p.actionAtItemEnd = .advance
+        p.automaticallyWaitsToMinimizeStalling = false
         looper = AVPlayerLooper(player: p, templateItem: item)
         p.isMuted = cfg.mute
         p.volume = cfg.mute ? 0 : 1
@@ -1520,7 +1524,7 @@ try? data.write(to: URL(fileURLWithPath: "/tmp/library-snap.png"))
         if pause && (cfg.poster || cfg.lockPoster) {
             for sw in screens { sw.writeDesktopPoster(nil, force: true) }
             say("LOCK-POSTER refreshed screens=\(screens.count)")
-            if cfg.lockPoster { syncLockToDesktop() }
+            if cfg.lockPoster { syncLockToDesktop(restart: false) }
         }
         // 醒來／解鎖後，系統有時會把桌布改回舊圖 → 重新套一次我們的定格圖（60 秒內不重複做，避免一直重畫）
         if !pause && (cfg.poster || cfg.lockPoster) && Date().timeIntervalSince(lastPosterRefreshAt) > 60 {
@@ -1572,7 +1576,9 @@ try? data.write(to: URL(fileURLWithPath: "/tmp/library-snap.png"))
     func healthTick() {
         healthLogTick += 1
         // 每 20 次（約 60 秒）檢查一次系統桌布／鎖定畫面指到的海報還在不在；不在就自己修
-        if healthLogTick % 20 == 0 { verifyPosterRefs() }
+        if healthLogTick % 20 == 0 {
+            DispatchQueue.global(qos: .utility).async { [weak self] in self?.verifyPosterRefs() }
+        }
         // 速度自我修復：任何 play() / 重掛 item 都會把 rate 拉回 1.0，這裡每 3 秒校正一次
         for sw in screens {
             guard let p = sw.player, !cfg.paused, cfg.kind == "video" else { continue }
@@ -2756,7 +2762,7 @@ extension AppDelegate {
         say("POSTER-CHECK dangling=\(missing.count) → self-heal")
         // 先修系統設定裡懸空的參照（指到現有最新海報），再保險重生一張
         let newest = dir.appendingPathComponent(refs.first { fm.fileExists(atPath: dir.appendingPathComponent($0).path) } ?? "")
-        _ = syncLockToDesktop()
+        _ = syncLockToDesktop(restart: false)
         if !fm.fileExists(atPath: newest.path) {
             for sw in screens { sw.writeDesktopPoster(nil, force: true) }
         }
@@ -2789,7 +2795,7 @@ extension AppDelegate {
 
     /// 把「鎖定畫面（Idle）」設成跟桌面同一張 —— 打密碼時就不會再看到舊圖
     @discardableResult
-    func syncLockToDesktop() -> Bool {
+    func syncLockToDesktop(restart: Bool = true) -> Bool {
         guard var obj = readWallpaperStore() else { say("STORE read failed"); return false }
         // 系統指到的海報被清掉了 → 桌面縮圖／Mission Control 會變回舊圖，改成指到現有的海報
         if let lp = screens.compactMap({ $0.lastPosterURL }).last { fixMissingPosterRefs(in: &obj, poster: lp) }
@@ -2806,9 +2812,12 @@ extension AppDelegate {
         }
         let (patched, changed) = syncIdleTree(obj)
         guard changed > 0, let out = patched as? [String: Any] else { say("STORE 沒有可同步的節點"); return false }
+        // 內容本來就一樣 → 不要碰檔案、更不要重啟 WallpaperAgent（重啟會讓桌面黑一下）
+        if NSDictionary(dictionary: out).isEqual(to: obj) { return true }
         backupWallpaperStore()
         guard writeWallpaperStore(out) else { return false }
-        restartWallpaperAgent()
+        // 只有 caller 允許時才重啟 agent：鎖定當下重啟會讓鎖定畫面閃黑
+        if restart { restartWallpaperAgent() }
         // 讀回來確認（WallpaperAgent 有時會把檔案改回舊值）
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             guard let self, let back = self.readWallpaperStore(),

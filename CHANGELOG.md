@@ -1,5 +1,23 @@
 # 更新紀錄
 
+## v0.9.22
+
+### 修：壁紙卡卡的、有時候黑一下、有時直接不動
+
+v0.9.19～0.9.21 的鎖定畫面同步下手太重：
+
+1. **每次都寫檔＋`killall WallpaperAgent`** → WallpaperAgent 重啟時桌面會黑一下、影片跟著頓一下（換壁紙、鎖定、解鎖都會觸發）
+   - 現在先比對：`Idle` 已經跟 `Desktop` 一樣就**完全不寫檔、不重啟**
+   - 鎖定前那次同步不再重啟 agent
+2. **每分鐘自檢在主執行緒解析整個 `Index.plist`**（694 個節點、上百個 binary plist）→ 定期卡一下
+   - 改丟到背景 `utility` 佇列
+3. **卡住時復原太慢**（第一次只 seek、要等 9～12 秒才重建）
+   - 第一次直接 `playImmediately(atRate:)`
+   - 第二次就 `softRebuildPlayer()`（不黑閃）
+   - `automaticallyWaitsToMinimizeStalling = false`（不為了緩衝而停格）
+
+實測（背景播放 60 秒）：CPU 1.2～2.5%、`UNFREEZE` 0 次、`AERIAL` 0 次、`STORE idle` 0 次，播放時間正常前進。
+
 ## v0.9.21
 
 ### 「懸空海報」問題的長期防護（三層）
